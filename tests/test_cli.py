@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -878,7 +879,13 @@ def test_collection_run_publishes_empty_run_and_snapshot_manifest() -> None:
         assert snapshot_manifest["source_kind"] == "opencode"
         assert snapshot_manifest["object_kind"] == "session"
         assert snapshot_manifest["source_id"] == "session/id:unsafe"
-        assert snapshot_manifest["evidence_files"] == [{"path": "session.json"}]
+        assert snapshot_manifest["evidence_files"] == [
+            {
+                "path": "session.json",
+                "size": len(b"source-native"),
+                "sha256": hashlib.sha256(b"source-native").hexdigest(),
+            }
+        ]
         assert (snapshot_directory / "session.json").read_bytes() == b"source-native"
         assert manifest["snapshots"] == []
         next_manifest = json.loads(
@@ -1090,7 +1097,13 @@ def test_manifest_paths_are_posix_and_object_kind_is_an_archive_identifier() -> 
             (snapshot_directory / "snapshot.json").read_text()
         )
 
-        assert snapshot_manifest["evidence_files"] == [{"path": "nested/session.json"}]
+        assert snapshot_manifest["evidence_files"] == [
+            {
+                "path": "nested/session.json",
+                "size": len(b"session"),
+                "sha256": hashlib.sha256(b"session").hexdigest(),
+            }
+        ]
         assert (
             json.loads((published / "run.json").read_text())["snapshots"][0]["path"]
             == "snapshots/session/c2Vzc2lvbi0y"
