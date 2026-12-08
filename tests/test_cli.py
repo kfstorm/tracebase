@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -13,6 +14,7 @@ from stat import S_IMODE
 
 import pytest
 
+from tests.archive_helpers import build_run, write_session_snapshot
 from tracebase import cli, github_identity
 from tracebase.archive import (
     Archive,
@@ -48,38 +50,6 @@ class RecordingReporter:
 
     def emit(self, event: ProgressEvent) -> None:
         self.events.append(event)
-
-
-def build_run(
-    archive: Archive,
-    from_text: str = "2026-01-01T00:00:00+00:00",
-    to_text: str = "2026-01-01T01:00:00+00:00",
-) -> CollectionRun:
-    return CollectionRun(
-        archive,
-        "opencode",
-        "instance-1",
-        CollectionRange.parse(from_text, to_text),
-        collector_version="test",
-        effective_options={},
-    )
-
-
-def write_session_snapshot(
-    run: CollectionRun, *, source_id: str = "session-1", evidence: bool = True
-) -> Path:
-    snapshot_root = run.write_snapshot(
-        Snapshot(
-            source_kind="opencode",
-            object_kind="session",
-            source_id=source_id,
-            observation_window=run.collection_range.as_manifest(),
-            evidence_files=({"path": "session.json"},),
-        )
-    )
-    if evidence:
-        run.write_evidence(snapshot_root, "session.json", b"session")
-    return snapshot_root
 
 
 def build_github_run(archive: Archive) -> CollectionRun:
@@ -878,7 +848,13 @@ def test_collection_run_publishes_empty_run_and_snapshot_manifest() -> None:
         assert snapshot_manifest["source_kind"] == "opencode"
         assert snapshot_manifest["object_kind"] == "session"
         assert snapshot_manifest["source_id"] == "session/id:unsafe"
-        assert snapshot_manifest["evidence_files"] == [{"path": "session.json"}]
+        assert snapshot_manifest["evidence_files"] == [
+            {
+                "path": "session.json",
+                "size": len(b"source-native"),
+                "sha256": hashlib.sha256(b"source-native").hexdigest(),
+            }
+        ]
         assert (snapshot_directory / "session.json").read_bytes() == b"source-native"
         assert manifest["snapshots"] == []
         next_manifest = json.loads(
@@ -1090,7 +1066,13 @@ def test_manifest_paths_are_posix_and_object_kind_is_an_archive_identifier() -> 
             (snapshot_directory / "snapshot.json").read_text()
         )
 
-        assert snapshot_manifest["evidence_files"] == [{"path": "nested/session.json"}]
+        assert snapshot_manifest["evidence_files"] == [
+            {
+                "path": "nested/session.json",
+                "size": len(b"session"),
+                "sha256": hashlib.sha256(b"session").hexdigest(),
+            }
+        ]
         assert (
             json.loads((published / "run.json").read_text())["snapshots"][0]["path"]
             == "snapshots/session/c2Vzc2lvbi0y"

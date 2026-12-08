@@ -19,6 +19,7 @@ repos:
       - id: check-ast
       - id: name-tests-test
         args: [--pytest-test-first]
+        exclude: ^tests/archive_helpers\.py$
 
   - repo: local
     hooks:

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -19,6 +22,7 @@ FORMAT_VERSION = 1
 _PATH_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _ARCHIVE_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 _FRACTIONAL_SECOND_PATTERN = re.compile(r"[.,]")
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SNAPSHOT_PATH_PARTS = 3
 
 
@@ -101,6 +105,18 @@ def _normalize_evidence_files(value: Any) -> list[dict[str, Any]]:
         paths.add(path_text)
         normalized_file = dict(evidence_file)
         normalized_file["path"] = path_text
+        size = normalized_file.get("size")
+        if size is not None and (
+            isinstance(size, bool) or not isinstance(size, int) or size <= 0
+        ):
+            raise ArchiveError("evidence file size must be a positive integer")
+        digest = normalized_file.get("sha256")
+        if digest is not None and (
+            not isinstance(digest, str) or not _SHA256_PATTERN.fullmatch(digest)
+        ):
+            raise ArchiveError(
+                "evidence file sha256 must be a lowercase SHA-256 digest"
+            )
         normalized.append(normalized_file)
     return normalized
 
@@ -139,6 +155,64 @@ def _ensure_no_symlink(path: Path, root: Path) -> None:
 
 def _is_regular_file(path: Path) -> bool:
     return path.is_file() and not path.is_symlink()
+
+
+def _fsync_directory(path: Path) -> None:
+    """Persist a directory entry update, such as a create, rename, or unlink."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_file(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_bytes_durable(path: Path, content: bytes) -> None:
+    """Write a complete file, then atomically replace the destination."""
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _ensure_directories(path: Path) -> None:
+    """Create missing directories and persist every new directory entry."""
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    if not current.is_dir():
+        raise ArchiveError("archive path parent is not a directory")
+    for directory in reversed(missing):
+        directory.mkdir()
+        _fsync_directory(directory.parent)
 
 
 def _utc_now() -> str:
@@ -328,6 +402,8 @@ def _validate_snapshot_filesystem(
     object_kind: str,
     source_id: str,
     run_completed_at: datetime | None = None,
+    *,
+    verify_digests: bool = False,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Validate one complete Snapshot tree and return its evidence order."""
     if not snapshot_root.is_dir() or snapshot_root.is_symlink():
@@ -353,11 +429,29 @@ def _validate_snapshot_filesystem(
 
     declared = _normalize_evidence_files(manifest.get("evidence_files"))
     evidence_paths = tuple(evidence_file["path"] for evidence_file in declared)
-    for path in evidence_paths:
+    for evidence_file in declared:
+        path = evidence_file["path"]
         evidence_path = snapshot_root.joinpath(*PurePosixPath(path).parts)
         _ensure_inside(evidence_path, snapshot_root)
         if not _is_regular_file(evidence_path):
             raise ArchiveError("declared evidence file is missing or not regular")
+        try:
+            size = evidence_path.stat().st_size
+        except OSError:
+            raise ArchiveError("declared evidence file is unreadable") from None
+        if size <= 0:
+            raise ArchiveError("declared evidence file is empty")
+        declared_size = evidence_file.get("size")
+        if declared_size is not None and declared_size != size:
+            raise ArchiveError("declared evidence file size does not match")
+        digest = evidence_file.get("sha256")
+        if verify_digests and digest is not None:
+            try:
+                actual_digest = _sha256_file(evidence_path)
+            except OSError:
+                raise ArchiveError("declared evidence file is unreadable") from None
+            if actual_digest != digest:
+                raise ArchiveError("declared evidence file digest does not match")
 
     actual_paths: set[str] = set()
     for path in snapshot_root.rglob("*"):
@@ -430,6 +524,8 @@ def _load_published_snapshot(
     run: dict[str, Any],
     entry: Any,
     run_completed_at: datetime | None = None,
+    *,
+    verify_digests: bool = False,
 ) -> PublishedSnapshot:
     path = _published_snapshot_path(entry)
     try:
@@ -455,7 +551,12 @@ def _load_published_snapshot(
     if not root.is_dir() or root.is_symlink():
         raise ArchiveError("snapshot directory is not regular")
     manifest, evidence_paths = _validate_snapshot_filesystem(
-        root, source_kind, object_kind, source_id, run_completed_at
+        root,
+        source_kind,
+        object_kind,
+        source_id,
+        run_completed_at,
+        verify_digests=verify_digests,
     )
     return PublishedSnapshot(run, manifest, _EvidenceStore(root, evidence_paths), root)
 
@@ -495,7 +596,10 @@ def _load_published_run_manifest(run_root: Path) -> PublishedRun:
 
 
 def _load_published_run_snapshots(
-    run_root: Path, published_run: PublishedRun
+    run_root: Path,
+    published_run: PublishedRun,
+    *,
+    verify_digests: bool = False,
 ) -> PublishedRun:
     run = published_run.manifest
     entries = run["snapshots"]
@@ -529,26 +633,41 @@ def _load_published_run_snapshots(
             raise ArchiveError("snapshot directory is not regular")
     _started_at, completed_at = _parse_published_run_timestamps(run)
     snapshots = tuple(
-        _load_published_snapshot(run_root, run, entry, completed_at)
+        _load_published_snapshot(
+            run_root,
+            run,
+            entry,
+            completed_at,
+            verify_digests=verify_digests,
+        )
         for entry in entries
     )
     return PublishedRun(run, snapshots)
 
 
-def load_published_archive(root: str | Path) -> tuple[PublishedRun, ...]:
+def load_published_archive(
+    root: str | Path, *, verify_digests: bool = False
+) -> tuple[PublishedRun, ...]:
     """Load every published run using only the shared archive contract."""
     loaded: list[PublishedRun] = []
     for run_root in _published_run_roots(root):
         published_run = _load_published_run_manifest(run_root)
         if published_run.manifest["snapshots"]:
-            loaded.append(_load_published_run_snapshots(run_root, published_run))
+            loaded.append(
+                _load_published_run_snapshots(
+                    run_root, published_run, verify_digests=verify_digests
+                )
+            )
         else:
             loaded.append(published_run)
     return tuple(loaded)
 
 
 def load_published_context_archive(
-    root: str | Path, before: datetime
+    root: str | Path,
+    before: datetime,
+    *,
+    verify_digests: bool = False,
 ) -> tuple[PublishedRun, ...]:
     """Load Context-relevant snapshots while retaining run metadata."""
     loaded: list[PublishedRun] = []
@@ -563,7 +682,11 @@ def load_published_context_archive(
         if completed_at <= before:
             loaded.append(published_run)
             continue
-        loaded.append(_load_published_run_snapshots(run_root, published_run))
+        loaded.append(
+            _load_published_run_snapshots(
+                run_root, published_run, verify_digests=verify_digests
+            )
+        )
     return tuple(loaded)
 
 
@@ -580,10 +703,11 @@ class Archive:
         staging_root = self.root / ".staging"
         if staging_root.is_symlink():
             raise ArchiveError(".staging cannot be a symlink")
-        staging_root.mkdir(parents=True, exist_ok=True)
+        _ensure_directories(staging_root)
         staging = staging_root / run_id
         _ensure_inside(staging, staging_root)
         staging.mkdir()
+        _fsync_directory(staging_root)
         return staging
 
     def has_overlap(
@@ -597,32 +721,51 @@ class Archive:
             return False
         for manifest_path in runs_root.glob("*/run.json"):
             manifest = self._read_manifest(manifest_path)
-            if manifest is None:
-                continue
             source = manifest.get("source")
             range_data = manifest.get("collection_range")
             if not isinstance(source, dict) or not isinstance(range_data, dict):
-                continue
-            if source.get("kind") != source_kind or source.get("scope_id") != scope_id:
-                continue
+                raise ArchiveError(
+                    f"published run manifest structure is invalid: {manifest_path}"
+                )
+            kind = source.get("kind")
+            manifest_scope_id = source.get("scope_id")
+            if (
+                not isinstance(kind, str)
+                or not kind
+                or not isinstance(manifest_scope_id, str)
+                or not manifest_scope_id
+            ):
+                raise ArchiveError(
+                    f"published run source identity is invalid: {manifest_path}"
+                )
             try:
                 published_range = CollectionRange.parse(
                     range_data["from"], range_data["to"]
                 )
-            except ArchiveError, KeyError, TypeError:
+            except (ArchiveError, KeyError, TypeError) as error:
+                raise ArchiveError(
+                    f"published run collection range is invalid: {manifest_path}"
+                ) from error
+            if kind != source_kind or manifest_scope_id != scope_id:
                 continue
             if collection_range.intersects(published_range):
                 return True
         return False
 
     @staticmethod
-    def _read_manifest(path: Path) -> dict[str, Any] | None:
+    def _read_manifest(path: Path) -> dict[str, Any]:
+        if not _is_regular_file(path):
+            raise ArchiveError(f"published run manifest is not a regular file: {path}")
         try:
             with path.open(encoding="utf-8") as stream:
                 value = json.load(stream)
-        except OSError, json.JSONDecodeError:
-            return None
-        return value if isinstance(value, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ArchiveError(
+                f"published run manifest is unreadable: {path}"
+            ) from error
+        if not isinstance(value, dict):
+            raise ArchiveError(f"published run manifest is invalid: {path}")
+        return value
 
 
 class CollectionRun:
@@ -653,7 +796,9 @@ class CollectionRun:
             raise ArchiveError("collection range overlaps a published run")
         self.staging = archive.create_staging(self.run_id)
         (self.staging / "snapshots").mkdir()
+        _fsync_directory(self.staging)
         self._snapshots: list[dict[str, Any]] = []
+        self._evidence_facts: dict[tuple[str, str], tuple[int, str]] = {}
 
     @property
     def snapshot_count(self) -> int:
@@ -662,7 +807,7 @@ class CollectionRun:
         return len(self._snapshots)
 
     def has_staged_snapshot(self, object_kind: str, source_id: str) -> bool:
-        """Return whether this run already staged an Artifact snapshot."""
+        """Return whether this run already staged a complete Artifact snapshot."""
 
         for entry in self._snapshots:
             if entry["object_kind"] != object_kind or entry["source_id"] != source_id:
@@ -675,10 +820,35 @@ class CollectionRun:
                     entry["object_kind"],
                     entry["source_id"],
                 )
+                if not self._staged_evidence_matches(entry, snapshot_root):
+                    return False
             except OSError, ArchiveError:
                 return False
             return True
         return False
+
+    def _staged_evidence_matches(
+        self, entry: dict[str, Any], snapshot_root: Path
+    ) -> bool:
+        manifest = _read_published_object(
+            snapshot_root / "snapshot.json", "snapshot manifest"
+        )
+        declared = _normalize_evidence_files(manifest.get("evidence_files"))
+        for evidence_file in declared:
+            fact = self._evidence_facts.get((entry["path"], evidence_file["path"]))
+            if fact is None:
+                return False
+            evidence_path = snapshot_root.joinpath(
+                *PurePosixPath(evidence_file["path"]).parts
+            )
+            if not _is_regular_file(evidence_path):
+                return False
+            expected_size, expected_digest = fact
+            if evidence_path.stat().st_size != expected_size:
+                return False
+            if _sha256_file(evidence_path) != expected_digest:
+                return False
+        return True
 
     def discard_staged_snapshot(self, object_kind: str, source_id: str) -> None:
         """Remove an incomplete staged Artifact snapshot before retrying it."""
@@ -692,6 +862,13 @@ class CollectionRun:
                 raise ArchiveError("Snapshot directory cannot be a symlink")
             if snapshot_root.exists():
                 shutil.rmtree(snapshot_root)
+                _fsync_directory(snapshot_root.parent)
+            entry_path = entry["path"]
+            self._evidence_facts = {
+                key: value
+                for key, value in self._evidence_facts.items()
+                if key[0] != entry_path
+            }
             self._snapshots.pop(index)
             return
 
@@ -713,12 +890,14 @@ class CollectionRun:
         object_root = snapshots_root / snapshot.object_kind
         _ensure_inside(object_root, snapshots_root)
         if object_root.exists():
-            if not object_root.is_dir():
+            if not object_root.is_dir() or object_root.is_symlink():
                 raise ArchiveError("Snapshot object area is not a directory")
         else:
             object_root.mkdir()
+            _fsync_directory(snapshots_root)
         snapshot_root = object_root / encode_path_id(snapshot.source_id)
-        snapshot_root.mkdir(parents=True, exist_ok=False)
+        snapshot_root.mkdir(exist_ok=False)
+        _fsync_directory(object_root)
         manifest = {
             "format_version": FORMAT_VERSION,
             "source_kind": snapshot.source_kind,
@@ -748,9 +927,19 @@ class CollectionRun:
     def write_evidence(
         self, snapshot_root: Path, relative_path: str | Path, content: bytes
     ) -> Path:
+        if not content:
+            raise ArchiveError("evidence content must not be empty")
         destination = self._evidence_destination(snapshot_root, relative_path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(content)
+        _ensure_directories(destination.parent)
+        _write_bytes_durable(destination, content)
+        if destination.stat().st_size != len(content):
+            raise ArchiveError("evidence file size changed during write")
+        self._record_evidence_fact(
+            snapshot_root,
+            destination,
+            len(content),
+            hashlib.sha256(content).hexdigest(),
+        )
         return destination
 
     def move_evidence(
@@ -759,10 +948,39 @@ class CollectionRun:
         _ensure_inside(source, self.staging)
         if not _is_regular_file(source):
             raise ArchiveError("evidence source is missing or not regular")
+        source_size = source.stat().st_size
+        if source_size <= 0:
+            raise ArchiveError("evidence source must not be empty")
         destination = self._evidence_destination(snapshot_root, relative_path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_directories(destination.parent)
+        _fsync_file(source)
+        _fsync_directory(source.parent)
         source.replace(destination)
+        _fsync_directory(destination.parent)
+        try:
+            size = destination.stat().st_size
+            digest = _sha256_file(destination)
+        except OSError:
+            raise ArchiveError("moved evidence file is unreadable") from None
+        if size != source_size:
+            raise ArchiveError("moved evidence file size changed")
+        if size <= 0:
+            raise ArchiveError("moved evidence file must not be empty")
+        self._record_evidence_fact(snapshot_root, destination, size, digest)
         return destination
+
+    def _record_evidence_fact(
+        self,
+        snapshot_root: Path,
+        destination: Path,
+        size: int,
+        digest: str,
+    ) -> None:
+        entry_path = snapshot_root.relative_to(self.staging).as_posix()
+        if not any(entry["path"] == entry_path for entry in self._snapshots):
+            raise ArchiveError("evidence destination is not a registered snapshot")
+        relative = destination.relative_to(snapshot_root).as_posix()
+        self._evidence_facts[(entry_path, relative)] = (size, digest)
 
     def _evidence_destination(
         self, snapshot_root: Path, relative_path: str | Path
@@ -781,9 +999,12 @@ class CollectionRun:
         ):
             raise ArchiveError("collection range overlaps a published run")
         completed_at = _utc_now()
+        self._finalize_snapshots()
         self._validate_snapshots(completed_at)
         runs_root = self.archive.root / "runs"
-        runs_root.mkdir(parents=True, exist_ok=True)
+        if runs_root.is_symlink():
+            raise ArchiveError("published runs root cannot be a symlink")
+        _ensure_directories(runs_root)
         published = runs_root / self.run_id
         if published.exists():
             raise ArchiveError("run ID already exists")
@@ -803,7 +1024,51 @@ class CollectionRun:
         }
         self._write_json(self.staging / "run.json", manifest)
         self.staging.rename(published)
+        _fsync_directory(runs_root)
+        _fsync_directory(self.archive.root / ".staging")
         return published
+
+    def _finalize_snapshots(self) -> None:
+        """Add durable size and digest facts before a run becomes publishable."""
+        snapshots_root = self.staging / "snapshots"
+        _ensure_inside(snapshots_root, self.staging)
+        if not snapshots_root.is_dir():
+            raise ArchiveError("Snapshot area is not a directory")
+        for entry in self._snapshots:
+            snapshot_root = self.staging / PurePosixPath(entry["path"])
+            _ensure_inside(snapshot_root, snapshots_root)
+            manifest = _read_published_object(
+                snapshot_root / "snapshot.json", "snapshot manifest"
+            )
+            declared = _normalize_evidence_files(manifest.get("evidence_files"))
+            for evidence_file in declared:
+                evidence_path = snapshot_root.joinpath(
+                    *PurePosixPath(evidence_file["path"]).parts
+                )
+                _ensure_inside(evidence_path, snapshot_root)
+                if not _is_regular_file(evidence_path):
+                    raise ArchiveError(
+                        "declared evidence file is missing or not regular"
+                    )
+                fact = self._evidence_facts.get((entry["path"], evidence_file["path"]))
+                if fact is None:
+                    raise ArchiveError(
+                        "declared evidence file was not written through CollectionRun"
+                    )
+                expected_size, expected_digest = fact
+                try:
+                    size = evidence_path.stat().st_size
+                    digest = _sha256_file(evidence_path)
+                except OSError:
+                    raise ArchiveError("declared evidence file is unreadable") from None
+                if size != expected_size or digest != expected_digest:
+                    raise ArchiveError(
+                        "declared evidence file changed after it was written"
+                    )
+                evidence_file["size"] = size
+                evidence_file["sha256"] = digest
+            manifest["evidence_files"] = declared
+            self._write_json(snapshot_root / "snapshot.json", manifest)
 
     def _validate_snapshots(self, completed_at: str) -> None:
         snapshots_root = self.staging / "snapshots"
@@ -822,11 +1087,12 @@ class CollectionRun:
                 entry["object_kind"],
                 entry["source_id"],
                 completed,
+                verify_digests=True,
             )
 
     @staticmethod
     def _write_json(path: Path, value: dict[str, Any]) -> None:
-        path.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        content = (
+            json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        _write_bytes_durable(path, content)
