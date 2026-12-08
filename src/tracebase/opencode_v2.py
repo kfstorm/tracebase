@@ -75,18 +75,26 @@ def pages(
         parameters = parameters | {"cursor": next_cursor}
 
 
-def validate_records(records: list[Any], *, messages: bool) -> list[dict[str, Any]]:
+def validate_records(
+    records: list[Any], *, messages: bool, operation: str = "session.list"
+) -> list[dict[str, Any]]:
     identifiers: set[str] = set()
-    for item in records:
+    for index, item in enumerate(records):
         if not isinstance(item, dict):
-            raise ArchiveError("OpenCode V2 API record is invalid")
+            raise ArchiveError(
+                f"OpenCode V2 API record is invalid in {operation} at index {index}"
+            )
         identifier, time = item.get("id"), item.get("time")
-        if (
-            not isinstance(identifier, str)
-            or not identifier
-            or identifier in identifiers
-        ):
-            raise ArchiveError("OpenCode V2 record identity is invalid")
+        if not isinstance(identifier, str) or not identifier:
+            raise ArchiveError(
+                f"OpenCode V2 record identity is invalid in {operation} "
+                f"at index {index}"
+            )
+        if identifier in identifiers:
+            raise ArchiveError(
+                f"OpenCode V2 record identity is duplicated in {operation} "
+                f"at index {index}: {identifier}"
+            )
         identifiers.add(identifier)
         if not isinstance(time, dict):
             raise ArchiveError("OpenCode V2 record time is invalid")
@@ -185,6 +193,7 @@ def collect_v2(
     sessions = validate_records(
         [item for _, response, _ in discovery for item in response["data"]],
         messages=False,
+        operation="session.list",
     )
     discovered_at = _now()
     selected = [
@@ -210,13 +219,18 @@ def collect_v2(
         observed_from = project_started
         parameters = {"sessionID": session["id"]}
         raw_session, response = api("session.get", parameters)
-        native_session = validate_records([response.get("data")], messages=False)[0]
+        native_session = validate_records(
+            [response.get("data")],
+            messages=False,
+            operation=f"session.get:{session['id']}",
+        )[0]
         if native_session["id"] != session["id"]:
             raise ArchiveError("OpenCode V2 evidence identity is invalid")
         message_pages = pages("session.message.list", {"sessionID": session["id"]})
         validate_records(
             [item for _, response, _ in message_pages for item in response["data"]],
             messages=True,
+            operation=f"session.message.list:{session['id']}",
         )
         evidence: dict[str, bytes] = {"session.json": raw_session}
         requests = [
